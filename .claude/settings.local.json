@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(GROQ_API_KEY=GROQ_API_KEY_PLACEHOLDER python3 *)"
+    ]
+  }
+}

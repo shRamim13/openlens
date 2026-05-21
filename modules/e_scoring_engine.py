@@ -15,6 +15,15 @@ llm = ChatGroq(
     temperature=0.1
 )
 
+# Confidence multipliers based on data source
+CONFIDENCE_MAP = {
+    'google_maps': 1.0,
+    'ai_estimated': 0.7,
+    'osm_tag': 0.5,
+    'estimated': 0.3,
+    'unknown': 0.3,
+}
+
 RANKING_PROMPT = PromptTemplate(
     input_variables=["query", "businesses"],
     template="""You are an expert local guide. Given a user query and found places, assign a relevance score 1-10 for each.
@@ -37,26 +46,43 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     return R * c
 
 def calculate_score(business: Business, user_lat: float, user_lon: float, semantic_multiplier: float = 1.0) -> float:
-    """Calculate composite score for a business"""
+    """Calculate composite score with confidence weighting."""
+    review_weight = config['scoring']['review_weight']
     rating_weight = config['scoring']['rating_weight']
     relevance_weight = config['scoring']['relevance_weight']
     distance_weight = config['scoring']['distance_weight']
 
-    rating_score = business.rating / 5.0 if business.rating else 0
+    # Rating score (0-5 -> 0-1)
+    rating_score = (business.rating or 0) / 5.0
 
+    # Review count score (normalized to 0-1, capped at 5000 reviews)
+    review_score = min(1.0, (business.rating_count or 0) / 5000.0)
+
+    # Distance score (closer = higher)
     distance = haversine_distance(user_lat, user_lon, business.latitude, business.longitude)
-    max_distance = 10.0
+    max_distance = 20.0  # 20km max for scoring
     distance_score = max(0, 1 - (distance / max_distance))
 
+    # Relevance (based on review count as proxy for popularity)
     relevance_score = min(1, (business.rating_count or 0) / 100)
 
-    base_score = (rating_score * rating_weight) + (relevance_score * relevance_weight) + (distance_score * distance_weight)
-    final_score = base_score * semantic_multiplier
+    # Base composite score
+    base_score = (review_score * review_weight) + \
+                 (rating_score * rating_weight) + \
+                 (relevance_score * relevance_weight) + \
+                 (distance_score * distance_weight)
+
+    # Apply LLM semantic multiplier
+    base_score *= semantic_multiplier
+
+    # Apply confidence multiplier based on data source
+    confidence = CONFIDENCE_MAP.get(business.rating_source, 0.3)
+    final_score = base_score * confidence
 
     return round(final_score, 3)
 
 def rank_businesses(businesses: list[Business], user_lat: float, user_lon: float, original_query: str = "") -> list[Business]:
-    """Rank businesses by composite score with AI evaluation"""
+    """Rank businesses by composite score with AI evaluation and confidence weighting."""
     if not businesses:
         return []
 

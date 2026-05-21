@@ -12,13 +12,13 @@ LOCATION_TYPE_RADII = {
     'quarter': 5,
     'city_district': 8,
     'town': 10,
-    'city': 30,
+    'city': 15,
     'county': 20,
     'district': 30,
-    'state': 40,
-    'province': 40,
-    'region': 40,
-    'country': 50,
+    'state': 50,
+    'province': 50,
+    'region': 50,
+    'country': 100,
 }
 
 async def resolve_location(query: str, search_mode: str = "near") -> dict:

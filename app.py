@@ -139,6 +139,8 @@ if query:
                 lon=loc_result['lon'],
                 radius_km=radius,
                 category=category,
+                location_type=loc_type,
+                location_name=loc_result.get('place_name', location_name or ''),
             ))
 
             status.write(f"✅ Found {len(businesses)} places")
@@ -146,7 +148,7 @@ if query:
             status.write("🔎 Searching for ratings...")
             businesses = asyncio.run(fetch_reviews(businesses, location_name or loc_result.get('place_name', '')))
             found_ratings = sum(1 for b in businesses if b.rating_source == 'duckduckgo')
-            status.write(f"✅ Found ratings for {found_ratings}/{len(businesses)} places")
+            # status.write(f"✅ Found ratings for {found_ratings}/{len(businesses)} places")
 
             status.write("📊 Ranking results...")
             lat_for_rank = loc_result['lat']
@@ -175,15 +177,18 @@ if query:
             # Sort controls
             sort_options = {
                 "By Score (Recommended)": "score",
-                "By Distance": "distance",
+                "By Most Reviews": "reviews",
                 "By Rating": "rating",
+                "By Distance": "distance",
                 "By Name": "name"
             }
             sort_choice = st.selectbox("Sort by:", list(sort_options.keys()), index=0)
 
             sorted_results = list(ranked)
             sort_key = sort_options[sort_choice]
-            if sort_key == "distance":
+            if sort_key == "reviews":
+                sorted_results.sort(key=lambda b: b.rating_count or 0, reverse=True)
+            elif sort_key == "distance":
                 sorted_results.sort(key=lambda b: b.distance_km or 999)
             elif sort_key == "rating":
                 sorted_results.sort(key=lambda b: b.rating or 0, reverse=True)
@@ -216,11 +221,9 @@ if query:
                         st.markdown(f'<a href="{map_url}" target="_blank" class="map-link">📍 Google Maps</a> · <a href="{osm_url}" target="_blank" class="map-link">🗺️ OpenStreetMap</a>', unsafe_allow_html=True)
                     with col2:
                         rating_label = f"{biz.rating}/5" if biz.rating else "N/A"
-                        if biz.rating_source == 'duckduckgo':
-                            rating_label += "\n(web)"
-                        elif biz.rating_source == 'osm_tag':
-                            rating_label += "\n(OSM)"
-                        st.metric("Rating", rating_label)
+                        source_badge = {'google_maps': '✅', 'ai_estimated': '⚠️', 'osm_tag': '📍', 'estimated': '❓', 'unknown': '❓'}
+                        badge = source_badge.get(biz.rating_source, '❓')
+                        st.metric("Rating", f"{rating_label} {badge}")
                     with col3:
                         st.metric("Distance", f"{biz.distance_km:.1f} km" if biz.distance_km else "N/A")
 

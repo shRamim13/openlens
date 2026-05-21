@@ -13,13 +13,14 @@ location:
   max_radius_km: 50
 
 search:
-  max_results: 20
+  max_results: 50
   timeout_seconds: 30
 
 scoring:
-  rating_weight: 0.6
-  relevance_weight: 0.3
-  distance_weight: 0.1
+  review_weight: 0.35
+  rating_weight: 0.30
+  relevance_weight: 0.18
+  distance_weight: 0.17
 
 api:
   host: "0.0.0.0"

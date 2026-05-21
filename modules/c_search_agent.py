@@ -1,4 +1,4 @@
-"""Module C: Search Agent - Query OpenStreetMap for businesses"""
+"""Module C: Search Agent - Query OpenStreetMap + SerpAPI for businesses"""
 import httpx
 import asyncio
 import re
@@ -7,6 +7,9 @@ from models.business import Business
 
 with open('config/settings.yaml') as f:
     config = yaml.safe_load(f)
+
+SERPAPI_KEY = "98b8042cbf1e9c67dd740efadb7245c794046694f6d46469bae27093683ca583"
+SERPAPI_URL = "https://serpapi.com/search.json"
 
 SPECIAL_CATEGORIES = {
     'cafe': ('amenity', 'cafe'),
@@ -579,7 +582,337 @@ def get_osm_query_parts(category: str) -> list[tuple[str, str]]:
     return parts
 
 async def search_businesses(lat: float, lon: float, radius_km: float, category: str,
+                            location_type: str = "city", location_name: str = "",
                             max_retries: int = 2) -> list[Business]:
+    """Search businesses: Try SerpAPI (Google Maps) first, fallback to OSM."""
+    # Phase 1: Try SerpAPI Google Maps
+    serpapi_results = await _search_serpapi(lat, lon, radius_km, category, location_type, location_name)
+    if serpapi_results:
+        print(f"SerpAPI returned {len(serpapi_results)} results")
+        return serpapi_results
+
+    # Phase 2: Fallback to OSM
+    print(f"SerpAPI returned empty, falling back to OSM...")
+    return await _search_osm(lat, lon, radius_km, category, max_retries)
+
+async def _search_serpapi_large_area(search_term: str, location_name: str, lat: float, lon: float) -> list[Business]:
+    """Search Google Maps for large areas (country/state) using location name."""
+    query = f"{search_term} in {location_name}" if location_name else search_term
+    max_results = config['search']['max_results']
+    all_businesses = []
+    start = 0
+    
+    while len(all_businesses) < max_results and start < 60:
+        params = {
+            'engine': 'google_maps',
+            'q': query,
+            'type': 'search',
+            'api_key': SERPAPI_KEY,
+            'start': start,
+        }
+
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(SERPAPI_URL, params=params, timeout=20.0)
+                
+                if resp.status_code != 200:
+                    break
+
+                data = resp.json()
+                local_results = data.get('local_results', [])
+                
+                if not local_results or not isinstance(local_results, list):
+                    break
+
+                for place in local_results:
+                    try:
+                        gps = place.get('gps_coordinates', {})
+                        biz_lat = gps.get('latitude', lat)
+                        biz_lon = gps.get('longitude', lon)
+                        
+                        name = place.get('title') or place.get('name')
+                        if not name:
+                            continue
+
+                        rating = place.get('rating')
+                        reviews = place.get('reviews')
+
+                        all_businesses.append(Business(
+                            osm_id=place.get('data_cid', f"serpapi_{len(all_businesses)}"),
+                            name=name,
+                            latitude=biz_lat,
+                            longitude=biz_lon,
+                            category=search_term,
+                            rating=float(rating) if rating else None,
+                            rating_count=int(reviews) if reviews else None,
+                            rating_source='google_maps',
+                            address=place.get('address'),
+                            phone=place.get('phone'),
+                            website=place.get('website'),
+                            opening_hours=place.get('hours'),
+                            price=place.get('price'),
+                            category_type=place.get('type'),
+                            tags=[place.get('type_id', '')] if place.get('type_id') else [],
+                        ))
+                    except Exception:
+                        continue
+
+                pagination = data.get('pagination', {})
+                if not pagination.get('next'):
+                    break
+                
+                start += 20
+                await asyncio.sleep(0.5)
+
+        except Exception as e:
+            print(f"SerpAPI large area search failed: {e}")
+            break
+
+    return all_businesses[:max_results]
+
+async def _search_serpapi_web(search_term: str, lat: float, lon: float) -> list[Business]:
+    """Use Google web search for large area searches (country/state)."""
+    params = {
+        'engine': 'google',
+        'q': f'best {search_term} near {lat},{lon}',
+        'api_key': SERPAPI_KEY,
+        'num': 10,
+    }
+
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(SERPAPI_URL, params=params, timeout=20.0)
+            
+            if resp.status_code != 200:
+                return []
+
+            data = resp.json()
+            organic_results = data.get('organic_results', [])
+            
+            if not organic_results:
+                return []
+
+            businesses = []
+            for result in organic_results[:10]:
+                try:
+                    title = result.get('title', '')
+                    snippet = result.get('snippet', '')
+                    link = result.get('link', '')
+                    
+                    if not title:
+                        continue
+
+                    businesses.append(Business(
+                        osm_id=f"google_web_{len(businesses)}",
+                        name=title[:80],
+                        latitude=lat + (len(businesses) * 0.01) - 0.05,
+                        longitude=lon + (len(businesses) * 0.01) - 0.05,
+                        category=search_term,
+                        rating=None,
+                        rating_count=None,
+                        rating_source='google_web',
+                        website=link,
+                        description=snippet[:200],
+                        tags=[search_term],
+                    ))
+                except Exception:
+                    continue
+
+            return businesses
+    except Exception as e:
+        print(f"SerpAPI web search failed: {e}")
+        return []
+
+async def _search_serpapi(lat: float, lon: float, radius_km: float, category: str,
+                          location_type: str = "city", location_name: str = "") -> list[Business]:
+    """Search Google Maps via SerpAPI for real business data."""
+    # Map category to Google Maps search term
+    # For specific food types, search the exact term
+    food_categories = {
+        'restaurant': 'restaurant',
+        'cafe': 'cafe',
+        'coffee': 'coffee shop',
+        'fast_food': 'fast food',
+        'bakery': 'bakery',
+        'ice_cream': 'ice cream shop',
+        'pizza': 'pizza restaurant',
+        'sushi': 'sushi restaurant',
+        'kacchi': 'kacchi biryani',
+        'biryani': 'biryani restaurant',
+        'bangladeshi': 'bangladeshi restaurant',
+        'chinese': 'chinese restaurant',
+        'indian': 'indian restaurant',
+        'italian': 'italian restaurant',
+        'thai': 'thai restaurant',
+        'japanese': 'japanese restaurant',
+        'korean': 'korean restaurant',
+        'mexican': 'mexican restaurant',
+        'burger': 'burger restaurant',
+        'kebab': 'kebab restaurant',
+        'bbq': 'bbq restaurant',
+        'seafood': 'seafood restaurant',
+        'steak': 'steak house',
+        'vegan': 'vegan restaurant',
+        'vegetarian': 'vegetarian restaurant',
+        'dessert': 'dessert shop',
+        'donut': 'donut shop',
+        'noodles': 'noodle shop',
+        'ramen': 'ramen restaurant',
+        'dim_sum': 'dim sum restaurant',
+        'hotpot': 'hot pot restaurant',
+        'shawarma': 'shawarma restaurant',
+        'falafel': 'falafel restaurant',
+        'taco': 'taco restaurant',
+        'sandwich': 'sandwich shop',
+        'salad': 'salad shop',
+        'smoothie': 'smoothie shop',
+        'juice': 'juice bar',
+        'tea': 'tea house',
+        'pasta': 'pasta restaurant',
+        'curry': 'curry restaurant',
+        'tandoori': 'tandoori restaurant',
+        'mughlai': 'mughlai restaurant',
+        'kathi_roll': 'kathi roll',
+        'fuchka': 'fuchka',
+        'chaat': 'chaat restaurant',
+        'street_food': 'street food',
+    }
+    
+    search_term = food_categories.get(category.lower(), category.replace('_', ' ').replace('centre', 'center'))
+    
+    # For large areas (state/country), use Google Maps with the location name
+    if location_type in ('country', 'state', 'province', 'region'):
+        return await _search_serpapi_large_area(search_term, location_name, lat, lon)
+
+    max_results = config['search']['max_results']
+    all_businesses = []
+    start = 0
+    
+    # Paginate through SerpAPI results (20 per page)
+    while len(all_businesses) < max_results and start < 60:
+        params = {
+            'engine': 'google_maps',
+            'q': search_term,
+            'll': f'@{lat},{lon},{int(radius_km * 1000)}m',
+            'type': 'search',
+            'api_key': SERPAPI_KEY,
+            'start': start,
+        }
+
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(SERPAPI_URL, params=params, timeout=20.0)
+                
+                if resp.status_code != 200:
+                    break
+
+                data = resp.json()
+                local_results = data.get('local_results', [])
+                
+                if not local_results or not isinstance(local_results, list):
+                    break
+
+                for place in local_results:
+                    try:
+                        gps = place.get('gps_coordinates', {})
+                        biz_lat = gps.get('latitude', lat)
+                        biz_lon = gps.get('longitude', lon)
+                        
+                        name = place.get('title') or place.get('name')
+                        if not name:
+                            continue
+
+                        rating = place.get('rating')
+                        reviews = place.get('reviews')
+
+                        all_businesses.append(Business(
+                            osm_id=place.get('data_cid', f"serpapi_{len(all_businesses)}"),
+                            name=name,
+                            latitude=biz_lat,
+                            longitude=biz_lon,
+                            category=category,
+                            rating=float(rating) if rating else None,
+                            rating_count=int(reviews) if reviews else None,
+                            rating_source='google_maps',
+                            address=place.get('address'),
+                            phone=place.get('phone'),
+                            website=place.get('website'),
+                            opening_hours=place.get('hours'),
+                            price=place.get('price'),
+                            category_type=place.get('type'),
+                            tags=[place.get('type_id', '')] if place.get('type_id') else [],
+                        ))
+                    except Exception:
+                        continue
+
+                # Check if there are more pages
+                pagination = data.get('pagination', {})
+                if not pagination.get('next'):
+                    break
+                
+                start += 20
+                await asyncio.sleep(0.5)
+
+        except Exception as e:
+            print(f"SerpAPI search failed: {e}")
+            break
+
+    return all_businesses[:max_results]
+
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(SERPAPI_URL, params=params, timeout=20.0)
+            
+            if resp.status_code != 200:
+                return []
+
+            data = resp.json()
+            local_results = data.get('local_results', [])
+            
+            if not local_results or not isinstance(local_results, list):
+                return []
+
+            businesses = []
+            for place in local_results:
+                try:
+                    gps = place.get('gps_coordinates', {})
+                    biz_lat = gps.get('latitude', lat)
+                    biz_lon = gps.get('longitude', lon)
+                    
+                    name = place.get('title') or place.get('name')
+                    if not name:
+                        continue
+
+                    rating = place.get('rating')
+                    reviews = place.get('reviews')
+
+                    businesses.append(Business(
+                        osm_id=place.get('data_cid', f"serpapi_{len(businesses)}"),
+                        name=name,
+                        latitude=biz_lat,
+                        longitude=biz_lon,
+                        category=category,
+                        rating=float(rating) if rating else None,
+                        rating_count=int(reviews) if reviews else None,
+                        rating_source='google_maps',
+                        address=place.get('address'),
+                        phone=place.get('phone'),
+                        website=place.get('website'),
+                        opening_hours=place.get('hours'),
+                        price=place.get('price'),
+                        category_type=place.get('type'),
+                        tags=[place.get('type_id', '')] if place.get('type_id') else [],
+                    ))
+                except Exception:
+                    continue
+
+            return businesses
+    except Exception as e:
+        print(f"SerpAPI search failed: {e}")
+        return []
+
+async def _search_osm(lat: float, lon: float, radius_km: float, category: str,
+                      max_retries: int = 2) -> list[Business]:
     """Search OpenStreetMap via Overpass API using point + radius."""
     query_parts = get_osm_query_parts(category)
     radius_m = int(radius_km * 1000)
